@@ -12,6 +12,7 @@ Builds are cached by content hash, under the user cache directory.
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 import re
 import shutil
@@ -40,7 +41,7 @@ _VERILATOR_FLAGS = ["--trace"] if _TRACE else []
 # changing it rebuilds instead of silently reusing old binaries.
 _MODEL_OPT = ["-O2"]
 # Bump when the build commands change in a way the other key parts do not capture.
-_BUILD_RECIPE = "5"
+_BUILD_RECIPE = "7"
 
 
 class BuildError(RuntimeError):
@@ -162,6 +163,72 @@ def _verilated_top(obj: Path) -> str | None:
         if m:
             return m.group(1)
     return None
+
+
+_TOP_HINT = (
+    "If the folder also holds a testbench or other modules, name the design's top module: "
+    '--top <module> on the command line, or the "Top 模組" field in the web UI.'
+)
+
+
+def _module_ports(tc: Toolchain, args: list[str], bdir: Path) -> list[tuple[str, int, set[str]]] | None:
+    """Every module in the sources as (name, hierarchy level, port names), read from Verilator's
+    JSON tree. None if Verilator cannot produce it (syntax error, a version without --json-only).
+
+    The pass runs with --timing so a testbench with ``#`` delays, ``@(...)``, ``wait`` or ``fork``
+    does not stop it (--no-timing rejects the last three); it only reads the module structure.
+    Verilator emits one copy per parameter set (``dut__C8``, ``dut__C6``); these are merged under
+    the source name, keeping the highest level and every port name.
+    """
+    probe = bdir / "probe"
+    shutil.rmtree(probe, ignore_errors=True)
+    probe.mkdir(parents=True)
+    cmd = [*(tc.verilator_build or tc.verilator), "--json-only", "--timing", "-Wno-fatal",
+           "--prefix", PREFIX, "--Mdir", str(probe), *args]
+    try:
+        proc = subprocess.run(cmd, cwd=bdir, env=tc.env, capture_output=True, check=False)
+        trees = list(probe.glob("*.tree.json"))
+        if proc.returncode != 0 or len(trees) != 1:
+            return None
+        tree = json.loads(trees[0].read_text(encoding="utf-8", errors="replace"))
+    except (OSError, ValueError):
+        return None
+    finally:
+        shutil.rmtree(probe, ignore_errors=True)
+    modules: dict[str, tuple[int, set[str]]] = {}
+    for mod in tree.get("modulesp") or []:
+        if not isinstance(mod, dict) or mod.get("type") != "MODULE":
+            continue
+        name = str(mod.get("origName") or mod.get("name"))
+        level = int(mod.get("level") or 0)
+        ports = {
+            str(v.get("origName") or v.get("name"))
+            for v in mod.get("stmtsp") or []
+            if isinstance(v, dict) and v.get("type") == "VAR" and v.get("direction", "NONE") != "NONE"
+        }
+        if name in modules:
+            seen_level, seen_ports = modules[name]
+            level, ports = min(level, seen_level), ports | seen_ports
+        modules[name] = (level, ports)
+    return [(name, level, ports) for name, (level, ports) in modules.items()]
+
+
+def _pick_top(modules: list[tuple[str, int, set[str]]], ucf: UcfResult) -> str | None:
+    """The highest module in the hierarchy whose ports match at least one constrained UCF net.
+
+    Hierarchy comes first, so a wrapper is chosen over a core that matches more nets than the
+    wrapper exposes; matched nets only decide between modules at the same level. A tie in both,
+    or no match at all, returns None and Verilator decides as before.
+    """
+    nets = [n.port for n in ucf.nets.values() if n.loc]
+    scored = sorted(
+        ((-level, sum(n in ports for n in nets), name) for name, level, ports in modules),
+        reverse=True,
+    )
+    scored = [s for s in scored if s[1] > 0]
+    if not scored or (len(scored) > 1 and scored[1][:2] == scored[0][:2]):
+        return None
+    return scored[0][2]
 
 
 def _classes(mk_text: str) -> dict[str, list[str]]:
@@ -367,25 +434,42 @@ def build(
     if not (obj / f"{PREFIX}.h").is_file():
         obj.mkdir(parents=True, exist_ok=True)
         src_args, inc_dirs = _tool_sources(sources, bdir)
+        args = [f"-I{d}" for d in inc_dirs]
+        if prim:
+            args += ["-y", _tool_path(prim, "primitive library"), "+libext+.v"]
+        args += src_args
+        # No top given: Verilator would take the module nobody instantiates, which is the
+        # testbench when one sits next to the design. Prefer the module the constraints describe.
+        chosen = top
+        if chosen is None:
+            modules = _module_ports(tc, args, bdir)
+            chosen = _pick_top(modules, ucf) if modules else None
         cmd = [*(tc.verilator_build or tc.verilator), "--cc", "-Wno-fatal",
                "--prefix", PREFIX, "--Mdir", str(obj), *_VERILATOR_FLAGS]
-        if top:
-            cmd += ["--top-module", top]
-        cmd += [f"-I{d}" for d in inc_dirs]
-        if prim:
-            cmd += ["-y", _tool_path(prim, "primitive library"), "+libext+.v"]
-        cmd += src_args
+        if chosen:
+            cmd += ["--top-module", chosen]
+        cmd += args
         try:
             log = _run(cmd, tc, bdir, "Verilator")
-        except BuildError:
+        except BuildError as exc:
             for f in obj.glob("*"):
                 f.unlink()
+            if top is None and re.search(r"NEEDTIMINGOPT|MULTITOP", exc.log):
+                raise BuildError(f"{exc}\n{_TOP_HINT}", exc.log) from None
             raise
         (bdir / "verilator.log").write_text(log, encoding="utf-8")
 
     name = top or _verilated_top(obj) or name
     header_text = (obj / f"{PREFIX}.h").read_text(encoding="utf-8", errors="replace")
-    mapping = build_mapping(board, parse_model_header(header_text), ucf)
+    ports = parse_model_header(header_text)
+    if top is None:
+        located = [n for n in ucf.nets.values() if n.loc]
+        names = {p.name for p in ports}
+        if located and not any(n.port in names for n in located):
+            raise BuildError(
+                f"top module '{name}' has no port matching any net in {ucf_file.name}.\n{_TOP_HINT}"
+            )
+    mapping = build_mapping(board, ports, ucf)
     if mapping.errors:
         raise BuildError("cannot map the design to the board:\n  " + "\n  ".join(mapping.errors))
 

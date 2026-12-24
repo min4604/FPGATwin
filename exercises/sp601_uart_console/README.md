@@ -13,6 +13,8 @@ fpgatwin ui --rtl my_console --ucf my_console/uart_console.ucf
 
 或在網頁的「設計檔案」區直接選那個資料夾。
 
+同一個資料夾裡有 testbench 也沒關係，FPGATwin 會選 port 與約束檔對得上的模組當頂層；若選錯，執行時加 `--top <頂層模組名稱>`（網頁則填「Top 模組」欄）。
+
 ## 硬體
 
 | Port | 方向 | 腳位 | 說明 |

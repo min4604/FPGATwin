@@ -13,6 +13,8 @@ fpgatwin ui --rtl my_timer --ucf my_timer/seg7_timer.ucf
 或在網頁的「設計檔案」區直接選那個資料夾。七段顯示器的腳位與接法說明見 `docs/sp601_fmc_expansion.md`，
 段碼和掃描的寫法可以參考 `examples/sp601_seg7`。
 
+同一個資料夾裡有 testbench 也沒關係，FPGATwin 會選 port 與約束檔對得上的模組當頂層；若選錯，執行時加 `--top <頂層模組名稱>`（網頁則填「Top 模組」欄）。
+
 ## 硬體
 
 

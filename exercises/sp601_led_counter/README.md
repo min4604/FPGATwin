@@ -13,6 +13,8 @@ fpgatwin ui --rtl my_counter --ucf my_counter/led_counter.ucf
 或在網頁的「設計檔案」區直接選那個資料夾。沒做加分題時，會出現 `UART_TX` 沒有對應 port 的
 警告，可以不用理會。
 
+同一個資料夾裡有 testbench 也沒關係，FPGATwin 會選 port 與約束檔對得上的模組當頂層；若選錯，執行時加 `--top <頂層模組名稱>`（網頁則填「Top 模組」欄）。
+
 ## 硬體
 
 | Port | 方向 | 腳位 | 板上元件 |

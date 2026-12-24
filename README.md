@@ -102,7 +102,7 @@ FPGATwin 會用 Verilator 編譯設計、依 UCF 把 port 接到板上元件，�
 | :--- | :--- |
 | `--rtl` | Verilog / SystemVerilog 檔案或資料夾，可列多個 |
 | `--ucf` | 腳位約束檔：ISE `.ucf` 或 Vivado `.xdc`（`set_property PACKAGE_PIN`） |
-| `--top` | 頂層模組名稱（預設由 Verilator 自動判斷） |
+| `--top` | 頂層模組名稱（預設選 port 與約束檔對得上的模組中階層最高的，同階層再比對中的 net 數，所以同資料夾的 testbench 不會被選成頂層） |
 | `--board` | 開發板 id（預設 `xilinx_sp601`） |
 | `--port` | 本機埠號（預設 `8600`） |
 | `--speed` | 相對真實時間的模擬速度（預設 `1.0`；跑不到時會盡量快並顯示實際速率） |

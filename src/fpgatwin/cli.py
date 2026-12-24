@@ -136,7 +136,8 @@ def _add_design_args(p: argparse.ArgumentParser, required: bool) -> None:
     p.add_argument("--rtl", nargs="+", required=required, metavar="PATH",
                    help="Verilog/SystemVerilog files or folders")
     p.add_argument("--ucf", required=required, help="pin constraints: ISE .ucf or Vivado .xdc (set_property PACKAGE_PIN)")
-    p.add_argument("--top", help="top module name (default: detected by Verilator)")
+    p.add_argument("--top", help="top module name (default: the highest module whose ports "
+                   "match the constraint file)")
 
 
 def build_parser() -> argparse.ArgumentParser:

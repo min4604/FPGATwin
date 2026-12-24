@@ -378,3 +378,138 @@ def test_top_name_is_detected_and_xdc_works(tmp_path):
     assert result.top == "z_top"
     assert result.mapping.warnings == []
     assert sorted(result.mapping.connected_pins) == ["E13"]
+
+
+TB = ("module tb;\n"
+      "  reg clk = 0;\n"
+      "  wire [3:0] led;\n"
+      "  blinky dut(.USER_CLOCK(clk), .CPU_RESET(1'b0), .GPIO_SWITCH(4'd0), .GPIO_LED(led));\n"
+      "endmodule\n")
+TB_WITH_DELAYS = "`timescale 1ns/1ps\n" + TB.replace("  blinky", "  always #18.5 clk = ~clk;\n  blinky")
+# --no-timing rejects these (NOTIMING), not just the # delays
+TB_WITH_EVENTS = TB_WITH_DELAYS.replace("endmodule\n", (
+    "  initial begin\n"
+    "    @(posedge clk);\n"
+    "    wait (led == 4'd0);\n"
+    "    fork\n"
+    "      #10;\n"
+    "      @(posedge clk);\n"
+    "    join\n"
+    "    $finish;\n"
+    "  end\n"
+    "endmodule\n"))
+# Verilator makes one copy of blinky per CNT_BITS value
+TB_TWO_PARAMS = ("module tb;\n"
+                 "  reg clk = 0;\n"
+                 "  wire [3:0] a, b;\n"
+                 "  blinky #(.CNT_BITS(8)) d8(.USER_CLOCK(clk), .CPU_RESET(1'b0), .GPIO_SWITCH(4'd0), .GPIO_LED(a));\n"
+                 "  blinky #(.CNT_BITS(6)) d6(.USER_CLOCK(clk), .CPU_RESET(1'b0), .GPIO_SWITCH(4'd0), .GPIO_LED(b));\n"
+                 "endmodule\n")
+
+
+def _blinky_with(tmp_path, tb_source):
+    for name in ("blinky.v", "blinky.ucf"):
+        shutil.copy(EXAMPLE / name, tmp_path / name)
+    (tmp_path / "tb.v").write_text(tb_source, encoding="utf-8")
+    return [tmp_path / "blinky.v", tmp_path / "tb.v"], tmp_path / "blinky.ucf"
+
+
+@pytest.mark.parametrize("tb_source", [TB, TB_WITH_DELAYS, TB_WITH_EVENTS, TB_TWO_PARAMS],
+                         ids=["plain", "delays", "events-wait-fork", "two-params"])
+def test_testbench_next_to_design_is_not_the_top(tmp_path, tb_source):
+    """Without --top, the module matching the constraints is built, not the testbench above it."""
+    from fpgatwin.rtl.build import build
+
+    rtl, ucf = _blinky_with(tmp_path, tb_source)
+    result = build(load_board("xilinx_sp601"), rtl, ucf, toolchain=TOOLCHAIN)
+    assert result.top == "blinky"
+    assert result.mapping.warnings == []
+    assert [c.clock for c in result.mapping.clocks] == ["USER_CLOCK"]
+    assert sorted(result.mapping.connected_pins) == sorted(LEDS + ["N4", "D14", "E12", "F12", "V13"])
+
+
+def test_top_without_matching_ports_is_an_error(tmp_path):
+    """A detected top that matches no constraint fails with a hint instead of a dead board."""
+    from fpgatwin.rtl.build import BuildError, build
+
+    v = tmp_path / "other.v"
+    v.write_text("module other(input wire a, output wire b); assign b = a; endmodule\n", encoding="utf-8")
+    with pytest.raises(BuildError) as exc:
+        build(load_board("xilinx_sp601"), [v], EXAMPLE / "blinky.ucf", toolchain=TOOLCHAIN)
+    assert "'other' has no port matching any net in blinky.ucf" in str(exc.value)
+    assert "--top" in str(exc.value)
+
+
+def test_timing_error_without_top_gives_hint(tmp_path):
+    """Verilator's NEEDTIMINGOPT error (a testbench with delays chosen as top) comes with the --top hint."""
+    from fpgatwin.rtl.build import BuildError, build
+
+    tb = tmp_path / "tb.v"
+    tb.write_text(TB_WITH_DELAYS.replace("  blinky dut", "  // blinky dut"), encoding="utf-8")
+    with pytest.raises(BuildError) as exc:
+        build(load_board("xilinx_sp601"), [tb], EXAMPLE / "blinky.ucf", toolchain=TOOLCHAIN)
+    assert "--top" in str(exc.value)
+    assert "NEEDTIMINGOPT" in exc.value.log
+
+
+def test_wrapper_is_the_top_even_if_its_core_matches_more(tmp_path):
+    """top exposes only USER_CLOCK and GPIO_LED; the blinky inside matches every net but is not the top."""
+    from fpgatwin.rtl.build import build
+
+    for name in ("blinky.v", "blinky.ucf"):
+        shutil.copy(EXAMPLE / name, tmp_path / name)
+    (tmp_path / "top.v").write_text(
+        "module top(input wire USER_CLOCK, output wire [3:0] GPIO_LED);\n"
+        "  blinky core(.USER_CLOCK(USER_CLOCK), .CPU_RESET(1'b0), .GPIO_SWITCH(4'd0), .GPIO_LED(GPIO_LED));\n"
+        "endmodule\n", encoding="utf-8")
+    result = build(load_board("xilinx_sp601"), [tmp_path / "blinky.v", tmp_path / "top.v"],
+                   tmp_path / "blinky.ucf", toolchain=TOOLCHAIN)
+    assert result.top == "top"
+    assert [c.clock for c in result.mapping.clocks] == ["USER_CLOCK"]
+    assert sorted(result.mapping.connected_pins) == sorted(LEDS)
+
+
+def test_pick_top_compares_level_before_matched_nets():
+    from fpgatwin.constraints.ucf import parse_ucf_text
+    from fpgatwin.rtl.build import _pick_top
+
+    ucf = parse_ucf_text('NET "clk" LOC = "V10";\nNET "led" LOC = "E13";\n')
+    # a wrapper wins over its core even when the core matches more nets
+    assert _pick_top([("core", 2, {"clk", "led"}), ("top", 1, {"clk"})], ucf) == "top"
+    # a module matching nothing is not a candidate, however high it is
+    assert _pick_top([("tb", 1, set()), ("dut", 2, {"clk", "led"})], ucf) == "dut"
+    # same level: more matched nets wins
+    assert _pick_top([("a", 1, {"clk"}), ("b", 1, {"clk", "led"})], ucf) == "b"
+    # same level and same matches: undecided
+    assert _pick_top([("a", 1, {"clk", "led"}), ("b", 1, {"clk", "led"})], ucf) is None
+    assert _pick_top([("tb", 1, set())], ucf) is None
+
+
+def test_ui_upload_with_testbench_picks_design(tmp_path, monkeypatch):
+    """POST /api/load without a top also skips the testbench (the web UI's folder picker)."""
+    import http.client
+    import json
+    import threading
+
+    from fpgatwin.ui.server import create_server, default_loader
+
+    monkeypatch.setenv("FPGATWIN_CACHE", str(tmp_path / "cache"))
+    board = load_board("xilinx_sp601")
+    srv = create_server(board, port=0, loader=default_loader(board))
+    thread = threading.Thread(target=srv.serve_forever, daemon=True)
+    thread.start()
+    try:
+        files = [{"name": n, "content": (EXAMPLE / n).read_text(encoding="utf-8")}
+                 for n in ("blinky.v", "blinky.ucf")] + [{"name": "tb.v", "content": TB}]
+        conn = http.client.HTTPConnection("127.0.0.1", srv.port, timeout=300)
+        conn.request("POST", "/api/load", body=json.dumps({"files": files, "top": ""}),
+                     headers={"Content-Type": "application/json", "X-FPGATwin-Token": srv.token})
+        resp = conn.getresponse()
+        data = json.loads(resp.read())
+        conn.close()
+        assert resp.status == 200, data
+        assert data["engine"]["top"] == "blinky"
+        assert data["warnings"] == []
+    finally:
+        srv.close()
+        thread.join(timeout=2)
